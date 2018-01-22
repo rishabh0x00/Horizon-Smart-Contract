@@ -3,28 +3,28 @@
 FILE INFORMATION
 -----------------------------------------------------------------
 file:       ERC20FeeToken.sol
-version:    0.1
+version:    0.2
 author:     Block8 Technologies, in partnership with Havven
 
             Anton Jurisevic
 
-date:       2018-1-3
+date:       2018-1-16
 
-checked:    Samuel Brooks
-approved:   Samuel Brooks
+checked:    -
+approved:   -
 
 -----------------------------------------------------------------
 MODULE DESCRIPTION
 -----------------------------------------------------------------
 
 An ERC20-compliant token which also has a configurable fee rate
-that charged on its transfers.
+charged on its transfers.
 
 -----------------------------------------------------------------
 LICENCE INFORMATION
 -----------------------------------------------------------------
 
-Copyright (c) 2017 Havven.io
+Copyright (c) 2018 Havven.io
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -43,7 +43,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-    
+
 -----------------------------------------------------------------
 RELEASE NOTES
 -----------------------------------------------------------------
@@ -57,137 +57,181 @@ Find out more at https://www.block8.io/
 
 pragma solidity ^0.4.19;
 
-import "SafeFixedMath.sol";
+
+import "SafeDecimalMath.sol";
 import "Owned.sol";
 
-contract ERC20FeeToken is Owned, SafeFixedMath {
-    // Total nomins in the pool or in circulation.
-    // Supply is initially zero, but may be increased by the Havven foundation.
-    uint supply = 0;
- 
-    // Nomin balances for each address.
-    mapping(address => uint) balances;
 
-    // Nomin proxy transfer allowances.
-    mapping(address => mapping (address => uint256)) allowances;
+contract ERC20FeeToken is Owned, SafeDecimalMath {
+
+    /* ========== STATE VARIABLES ========== */
+
+    // ERC20 token data
+    // Allowance mapping domain: (owner, spender)
+    uint public totalSupply;
+    string public name;
+    string public symbol;
+    mapping(address => uint) public balanceOf;
+    mapping(address => mapping (address => uint256)) public allowance;
 
     // A percentage fee charged on each transfer.
     // Zero by default, but may be set in derived contracts.
-    uint public transferFee = 0;
+    uint public transferFeeRate;
+    // Fee may not exceed 10%.
+    uint public constant maxTransferFeeRate = UNIT / 10;
 
-    // Constructor
-    function ERC20FeeToken(address _owner) Owned(_owner) public { }
-   
-    // Get the total token supply
-    function totalSupply()
-        public
-        view
-        returns (uint)
-    {
-        return supply;
-    }
- 
-    // Get the account balance of another account with address _account
-    function balanceOf(address _account)
-        public
-        view
-        returns (uint)
-    {
-        return balances[_account];
-    }
+    // Collected fees sit here until they are distributed.
+    uint public feePool = 0;
 
-    // Return the fee charged on top in order to transfer _value worth of tokens.
-    function feeCharged(uint _value) 
+    // The address with the authority to distribute fees.
+    address public feeAuthority;
+
+
+    /* ========== CONSTRUCTOR ========== */
+
+    function ERC20FeeToken(string _name, string _symbol,
+                           uint initialSupply, address initialBeneficiary,
+                           uint _feeRate, address _feeAuthority,
+                           address _owner)
+        Owned(_owner)
         public
-        view
-        returns (uint)
     {
-        return safeMul(_value, transferFee);
+        name = _name;
+        symbol = _symbol;
+        totalSupply = initialSupply;
+        balanceOf[initialBeneficiary] = initialSupply;
+        transferFeeRate = _feeRate;
+        feeAuthority = _feeAuthority;
     }
 
-    function setTransferFee(uint newFee)
+
+    /* ========== SETTERS ========== */
+
+    function setTransferFeeRate(uint newFeeRate)
         public
         onlyOwner
     {
-        require(newFee <= UNIT);
-        transferFee = newFee;
-        TransferFeeUpdated(newFee);
+        require(newFeeRate <= maxTransferFeeRate);
+        transferFeeRate = newFeeRate;
+        TransferFeeRateUpdate(newFeeRate);
     }
- 
-    // Send _value amount of tokens to address _to
+
+
+    /* ========== VIEW FUNCTIONS ========== */
+
+    // Return the fee charged on top in order to transfer _value worth of tokens.
+    function transferFeeIncurred(uint _value)
+        public
+        view
+        returns (uint)
+    {
+        return safeDecMul(_value, transferFeeRate);
+        // Transfers less than the reciprocal of transferFeeRate should be completely eaten up by fees.
+        // This is on the basis that transfers less than this value will result in a nil fee.
+        // Probably too insignificant to worry about, but the following code will achieve it.
+        //      if (fee == 0 && transferFeeRate != 0) {
+        //          return _value;
+        //      }
+        //      return fee;
+    }
+
+    // The value that you would need to send so that the recipient receives
+    // a specified value.
+    function transferPlusFee(uint _value)
+        public
+        view
+        returns (uint)
+    {
+        return safeAdd(_value, safeDecMul(_value, transferFeeRate));
+    }
+
+
+    /* ========== MUTATIVE FUNCTIONS ========== */
+
     function transfer(address _to, uint _value)
         public
         returns (bool)
     {
-        // The fee is deducted from the sender's balance.
-        uint totalCharge = safeAdd(_value, feeCharged(_value));
-        if (subIsSafe(balances[msg.sender], totalCharge) &&
-            addIsSafe(balances[_to], _value)) {
-            Transfer(msg.sender, _to, _value);
-            // Zero-value transfers must fire the transfer event,
-            // but don't spend gas updating state if unnecessary.
-            if (_value == 0) {
-                return true;
-            }
-            balances[msg.sender] = safeSub(balances[msg.sender], totalCharge);
-            balances[_to] = safeAdd(balances[_to], _value);
+        // The fee is deducted from the sender's balance, in addition to
+        // the transferred quantity.
+        uint fee = transferFeeIncurred(_value);
+        uint totalCharge = safeAdd(_value, fee);
+
+        // Zero-value transfers must fire the transfer event...
+        Transfer(msg.sender, _to, _value);
+        TransferFeePaid(msg.sender, fee);
+
+        // ...but don't spend gas updating state unnecessarily.
+        if (_value == 0) {
             return true;
         }
-        return false;
+
+        // Insufficient balance will be handled by the safe subtraction.
+        balanceOf[msg.sender] = safeSub(balanceOf[msg.sender], totalCharge);
+        balanceOf[_to] = safeAdd(balanceOf[_to], _value);
+        feePool = safeAdd(feePool, fee);
+
+        return true;
     }
- 
-    // Send _value amount of tokens from address _from to address _to
+
     function transferFrom(address _from, address _to, uint _value)
         public
         returns (bool)
     {
-        // The fee is deducted from the sender's balance.
-        uint totalCharge = safeAdd(_value, feeCharged(_value));
-        if (subIsSafe(balances[_from], totalCharge) &&
-            subIsSafe(allowances[_from][msg.sender], totalCharge) &&
-            addIsSafe(balances[_to], _value)) {
-                Transfer(_from, _to, _value);
-                // Zero-value transfers must fire the transfer event,
-                // but don't spend gas updating state if unnecessary.
-                if (_value == 0) {
-                    return true;
-                }
-                balances[_from] = safeSub(balances[_from], totalCharge);
-                allowances[_from][msg.sender] = safeSub(allowances[_from][msg.sender], totalCharge);
-                balances[_to] = safeAdd(balances[_to], _value);
-                return true;
+        // The fee is deducted from the sender's balance, in addition to
+        // the transferred quantity.
+        uint fee = transferFeeIncurred(_value);
+        uint totalCharge = safeAdd(_value, fee);
+
+        // Zero-value transfers must fire the transfer event...
+        Transfer(_from, _to, _value);
+        TransferFeePaid(msg.sender, fee);
+
+        // ...but don't spend gas updating state unnecessarily.
+        if (_value == 0) {
+            return true;
         }
-        return false;
+
+        // Insufficient balance will be handled by the safe subtraction.
+        balanceOf[_from] = safeSub(balanceOf[_from], totalCharge);
+        allowance[_from][msg.sender] = safeSub(allowance[_from][msg.sender], totalCharge);
+        balanceOf[_to] = safeAdd(balanceOf[_to], _value);
+        feePool = safeAdd(feePool, fee);
+
+        return true;
     }
-  
-    // Allow _spender to withdraw from your account, multiple times, up to the _value amount.
-    // If this function is called again it overwrites the current allowance with _value.
-    // this function is required for some DEX functionality.
+
     function approve(address _spender, uint _value)
         public
         returns (bool)
     {
-        allowances[msg.sender][_spender] = _value;
+        allowance[msg.sender][_spender] = _value;
         Approval(msg.sender, _spender, _value);
         return true;
     }
- 
-    // Returns the amount which _spender is still allowed to withdraw from _owner
-    function allowance(address _owner, address _spender)
+
+    /* Withdraw tokens from the fee pool into a given account. */
+    function withdrawFee(address account, uint value)
         public
-        view
-        returns (uint)
     {
-        return allowances[_owner][_spender];
+        require(msg.sender == feeAuthority);
+        // Safe subtraction ensures an exception is thrown if the balance is insufficient.
+        feePool = safeSub(feePool, value);
+        balanceOf[account] = safeAdd(balanceOf[account], value);
+        FeeWithdrawal(account, value);
     }
- 
-    // Tokens were transferred.
+
+
+    /* ========== EVENTS ========== */
+
     event Transfer(address indexed _from, address indexed _to, uint _value);
- 
-    // approve(address _spender, uint _value) was called.
+
+    event TransferFeePaid(address indexed account, uint value);
+
     event Approval(address indexed _owner, address indexed _spender, uint _value);
 
-    // The transfer fee was updated.
-    event TransferFeeUpdated(uint newFee);
+    event TransferFeeRateUpdate(uint newFeeRate);
+
+    event FeeWithdrawal(address indexed account, uint value);
 }
 
