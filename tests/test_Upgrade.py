@@ -99,5 +99,3 @@ class TestHavven(unittest.TestCase):
         self.assertReverts(self.tok_transfer, MASTER, MASTER, DUMMY, UNIT)
 
         # valid_state = deploy_state(self.compiled, MASTER, DUMMY, 100 * UNIT, MASTER, self.erc20token.address)
-
-
