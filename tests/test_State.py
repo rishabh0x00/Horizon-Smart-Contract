@@ -4,10 +4,11 @@ from utils.deployutils import compile_contracts, attempt_deploy, mine_tx, \
 from utils.testutils import assertReverts
 from utils.testutils import ZERO_ADDRESS
 
-ERC20Token_SOURCE = "contracts/ERC20Token.sol"
-ERC20FeeToken_SOURCE = "contracts/ERC20FeeToken.sol"
-ERC20State_SOURCE = "contracts/ERC20State.sol"
-ERC20FeeState_SOURCE = "contracts/ERC20FeeState.sol"
+
+ExternStateProxyToken_SOURCE = "contracts/ExternStateProxyToken.sol"
+ExternStateProxyFeeToken_SOURCE = "contracts/ExternStateProxyFeeToken.sol"
+TokenState_SOURCE = "contracts/TokenState.sol"
+FeeTokenState_SOURCE = "contracts/FeeTokenState.sol"
 FAKEPROXY_SOURCE = "tests/contracts/FakeProxy.sol"
 
 
@@ -19,14 +20,14 @@ def deploy_state(name, compiled, sender, owner, supply, beneficiary, associated_
 
 
 def setUpModule():
-    print("Testing Upgrade...")
+    print("Testing token state contracts...")
 
 
 def tearDownModule():
     print()
 
 
-class TestERC20State(unittest.TestCase):
+class TestTokenState(unittest.TestCase):
     def setUp(self):
         self.snapshot = take_snapshot()
 
@@ -37,55 +38,55 @@ class TestERC20State(unittest.TestCase):
     def setUpClass(cls):
         cls.assertReverts = assertReverts
 
-        cls.compiled = compile_contracts([ERC20Token_SOURCE, FAKEPROXY_SOURCE])
+        cls.compiled = compile_contracts([ExternStateProxyToken_SOURCE, FAKEPROXY_SOURCE])
 
-        cls.erc20token, cls.construction_txr = attempt_deploy(
-            cls.compiled, 'ERC20Token', MASTER, ["Test Token", "TEST", 1000 * UNIT, MASTER, ZERO_ADDRESS, MASTER]
+        cls.token, cls.construction_txr = attempt_deploy(
+            cls.compiled, 'ExternStateProxyToken', MASTER, ["Test Token", "TEST", 1000 * UNIT, MASTER, ZERO_ADDRESS, MASTER]
         )
-        cls.erc20state = deploy_state('ERC20State', cls.compiled, MASTER, MASTER, 1000 * UNIT, MASTER,
-                                      cls.erc20token.address)
+        cls.tokenstate = deploy_state('TokenState', cls.compiled, MASTER, MASTER, 1000 * UNIT, MASTER,
+                                      cls.token.address)
 
         cls.fake_proxy, _ = attempt_deploy(cls.compiled, 'FakeProxy', MASTER, [])
-        mine_tx(cls.erc20token.functions.setProxy(cls.fake_proxy.address).transact({'from': MASTER}))
+        mine_tx(cls.token.functions.setProxy(cls.fake_proxy.address).transact({'from': MASTER}))
 
-        mine_tx(cls.erc20token.functions.setState(cls.erc20state.address).transact({'from': MASTER}))
+        mine_tx(cls.token.functions.setState(cls.tokenstate.address).transact({'from': MASTER}))
 
         cls.tok_set_state = lambda self, sender, addr: mine_tx(
-            cls.erc20token.functions.setState(addr).transact({'from': sender}))
-        cls.tok_state = lambda self: cls.erc20token.functions.state().call()
-        cls.tok_totalSupply = lambda self: cls.erc20token.functions.totalSupply().call()
-        cls.tok_name = lambda self: cls.erc20token.functions.name().call()
-        cls.tok_symbol = lambda self: cls.erc20token.functions.symbol().call()
-        cls.tok_balanceOf = lambda self, account: cls.erc20token.functions.balanceOf(account).call()
-        cls.tok_allowance = lambda self, account, spender: cls.erc20token.functions.allowance(account, spender).call()
+            cls.token.functions.setState(addr).transact({'from': sender}))
+        cls.tok_state = lambda self: cls.token.functions.state().call()
+        cls.tok_totalSupply = lambda self: cls.token.functions.totalSupply().call()
+        cls.tok_name = lambda self: cls.token.functions.name().call()
+        cls.tok_symbol = lambda self: cls.token.functions.symbol().call()
+        cls.tok_balanceOf = lambda self, account: cls.token.functions.balanceOf(account).call()
+        cls.tok_allowance = lambda self, account, spender: cls.token.functions.allowance(account, spender).call()
 
         cls.tok_transfer = lambda self, sender, argSender, to, value: mine_tx(
-            cls.erc20token.functions.transfer(argSender, to, value).transact({'from': sender}))
+            cls.token.functions.transfer(argSender, to, value).transact({'from': sender}))
         cls.tok_approve = lambda self, sender, spender, value: mine_tx(
-            cls.erc20token.functions.approve(spender, value).transact({'from': sender}))
+            cls.token.functions.approve(spender, value).transact({'from': sender}))
         cls.tok_transferFrom = lambda self, sender, argSender, fromAccount, to, value: mine_tx(
-            cls.erc20token.functions.transferFrom(argSender, fromAccount, to, value).transact({'from': sender}))
+            cls.token.functions.transferFrom(argSender, fromAccount, to, value).transact({'from': sender}))
 
         cls.state_setAssociatedContract = lambda self, sender, addr: mine_tx(
-            cls.erc20state.functions.setAssociatedContract(addr).transact({'from': sender}))
+            cls.tokenstate.functions.setAssociatedContract(addr).transact({'from': sender}))
         cls.state_setAllowance = lambda self, sender, frm, to, val: mine_tx(
-            cls.erc20state.functions.setAllowance(frm, to, val).transact({'from': sender}))
+            cls.tokenstate.functions.setAllowance(frm, to, val).transact({'from': sender}))
         cls.state_setBalance = lambda self, sender, acc, val: mine_tx(
-            cls.erc20state.functions.setBalance(acc, val).transact({'from': sender}))
+            cls.tokenstate.functions.setBalance(acc, val).transact({'from': sender}))
         cls.state_setTotalSupply = lambda self, sender, val: mine_tx(
-            cls.erc20state.functions.setTotalSupply(val).transact({'from': sender}))
+            cls.tokenstate.functions.setTotalSupply(val).transact({'from': sender}))
 
-        cls.state_associatedContract = lambda self: cls.erc20state.functions.associatedContract().call()
-        cls.state_totalSupply = lambda self: cls.erc20state.functions.totalSupply().call()
-        cls.state_balanceOf = lambda self, acc: cls.erc20state.functions.balanceOf(acc).call()
-        cls.state_allowance = lambda self, frm, to: cls.erc20state.functions.allowance(frm, to).call()
+        cls.state_associatedContract = lambda self: cls.tokenstate.functions.associatedContract().call()
+        cls.state_totalSupply = lambda self: cls.tokenstate.functions.totalSupply().call()
+        cls.state_balanceOf = lambda self, acc: cls.tokenstate.functions.balanceOf(acc).call()
+        cls.state_allowance = lambda self, frm, to: cls.tokenstate.functions.allowance(frm, to).call()
 
     def test_constructor(self):
         self.assertEqual(self.tok_name(), "Test Token")
         self.assertEqual(self.tok_symbol(), "TEST")
         self.assertEqual(self.tok_totalSupply(), 1000 * UNIT)
         self.assertEqual(self.tok_balanceOf(MASTER), 1000 * UNIT)
-        self.assertEquals(self.tok_state(), self.erc20state.address)
+        self.assertEquals(self.tok_state(), self.tokenstate.address)
 
     def test_change_state(self):
         new_state = ZERO_ADDRESS
@@ -95,8 +96,8 @@ class TestERC20State(unittest.TestCase):
         # assert an invalid state reverts when calling functions that are part of state
         self.assertReverts(self.tok_totalSupply)
 
-        valid_state = deploy_state('ERC20State', self.compiled, MASTER, MASTER, 100 * UNIT, MASTER,
-                                   self.erc20token.address)
+        valid_state = deploy_state('TokenState', self.compiled, MASTER, MASTER, 100 * UNIT, MASTER,
+                                   self.token.address)
         self.tok_set_state(MASTER, valid_state.address)
         self.assertEqual(self.tok_totalSupply(), 100 * UNIT)
 
@@ -108,7 +109,7 @@ class TestERC20State(unittest.TestCase):
         self.assertReverts(self.tok_transfer, MASTER, MASTER, DUMMY, UNIT)
 
         valid_token, txr = attempt_deploy(
-            self.compiled, 'ERC20Token', MASTER, ["Test2", "TEST2", 100 * UNIT, MASTER, self.erc20state.address, MASTER]
+            self.compiled, 'ExternStateProxyToken', MASTER, ["Test2", "TEST2", 100 * UNIT, MASTER, self.tokenstate.address, MASTER]
         )
 
         self.state_setAssociatedContract(MASTER, valid_token.address)
@@ -118,7 +119,7 @@ class TestERC20State(unittest.TestCase):
 
     def test_balances_after_swap(self):
         valid_token, txr = attempt_deploy(  # initial supply and beneficiary don't have to be set, as state exists
-            self.compiled, 'ERC20Token', MASTER, ["Test2", "TEST2", 0, ZERO_ADDRESS, self.erc20state.address, MASTER]
+            self.compiled, 'ExternStateProxyToken', MASTER, ["Test2", "TEST2", 0, ZERO_ADDRESS, self.tokenstate.address, MASTER]
         )
         # new token only reads balances, but state doesn't accept any changes from it, until the token is
         #   set in the state as the associated contract
@@ -152,7 +153,7 @@ class TestERC20State(unittest.TestCase):
 
     def test_allowances(self):
         valid_token, txr = attempt_deploy(  # initial supply and beneficiary don't have to be set, as state exists
-            self.compiled, 'ERC20Token', MASTER, ["Test2", "TEST2", 0, ZERO_ADDRESS, self.erc20state.address, MASTER]
+            self.compiled, 'ExternStateProxyToken', MASTER, ["Test2", "TEST2", 0, ZERO_ADDRESS, self.tokenstate.address, MASTER]
         )
         fake_proxy, _ = attempt_deploy(self.compiled, 'FakeProxy', MASTER, [])
         mine_tx(valid_token.functions.setProxy(fake_proxy.address).transact({'from': MASTER}))
@@ -194,7 +195,7 @@ class TestERC20State(unittest.TestCase):
         )
 
 
-class TestERC20FeeState(unittest.TestCase):
+class TestFeeTokenState(unittest.TestCase):
     def setUp(self):
         self.snapshot = take_snapshot()
 
@@ -205,60 +206,60 @@ class TestERC20FeeState(unittest.TestCase):
     def setUpClass(cls):
         cls.assertReverts = assertReverts
 
-        cls.compiled = compile_contracts([ERC20FeeToken_SOURCE, FAKEPROXY_SOURCE])
+        cls.compiled = compile_contracts([ExternStateProxyFeeToken_SOURCE, FAKEPROXY_SOURCE])
 
         cls.fee_beneficiary = fresh_accounts(1)[0]
-        cls.erc20feetoken, cls.construction_txr = attempt_deploy(
-            cls.compiled, 'ERC20FeeToken', MASTER,
+        cls.feetoken, cls.construction_txr = attempt_deploy(
+            cls.compiled, 'ExternStateProxyFeeToken', MASTER,
             ["Test Token", "TEST", MASTER, UNIT // 100, cls.fee_beneficiary, ZERO_ADDRESS, MASTER]
         )
-        cls.erc20feestate = deploy_state('ERC20FeeState', cls.compiled, MASTER, MASTER, 1000 * UNIT, MASTER,
-                                         cls.erc20feetoken.address)
+        cls.feestate = deploy_state('FeeTokenState', cls.compiled, MASTER, MASTER, 1000 * UNIT, MASTER,
+                                         cls.feetoken.address)
 
         cls.fake_proxy, _ = attempt_deploy(cls.compiled, 'FakeProxy', MASTER, [])
-        mine_tx(cls.erc20feetoken.functions.setProxy(cls.fake_proxy.address).transact({'from': MASTER}))
+        mine_tx(cls.feetoken.functions.setProxy(cls.fake_proxy.address).transact({'from': MASTER}))
 
-        mine_tx(cls.erc20feetoken.functions.setState(cls.erc20feestate.address).transact({'from': MASTER}))
+        mine_tx(cls.feetoken.functions.setState(cls.feestate.address).transact({'from': MASTER}))
 
         cls.tok_set_state = lambda self, sender, addr: mine_tx(
-            cls.erc20feetoken.functions.setState(addr).transact({'from': sender}))
-        cls.tok_state = lambda self: cls.erc20feetoken.functions.state().call()
-        cls.tok_totalSupply = lambda self: cls.erc20feetoken.functions.totalSupply().call()
-        cls.tok_name = lambda self: cls.erc20feetoken.functions.name().call()
-        cls.tok_symbol = lambda self: cls.erc20feetoken.functions.symbol().call()
-        cls.tok_balanceOf = lambda self, account: cls.erc20feetoken.functions.balanceOf(account).call()
-        cls.tok_allowance = lambda self, account, spender: cls.erc20feetoken.functions.allowance(account,
+            cls.feetoken.functions.setState(addr).transact({'from': sender}))
+        cls.tok_state = lambda self: cls.feetoken.functions.state().call()
+        cls.tok_totalSupply = lambda self: cls.feetoken.functions.totalSupply().call()
+        cls.tok_name = lambda self: cls.feetoken.functions.name().call()
+        cls.tok_symbol = lambda self: cls.feetoken.functions.symbol().call()
+        cls.tok_balanceOf = lambda self, account: cls.feetoken.functions.balanceOf(account).call()
+        cls.tok_allowance = lambda self, account, spender: cls.feetoken.functions.allowance(account,
                                                                                                  spender).call()
 
         cls.tok_transfer = lambda self, sender, to, value: mine_tx(
-            cls.erc20feetoken.functions.transfer(to, value).transact({'from': sender}))
+            cls.feetoken.functions.transfer(to, value).transact({'from': sender}))
         cls.tok_approve = lambda self, sender, argSender, spender, value: mine_tx(
-            cls.erc20feetoken.functions.approve(spender, value).transact({'from': sender}))
+            cls.feetoken.functions.approve(spender, value).transact({'from': sender}))
         cls.tok_transferFrom = lambda self, sender, fromAccount, to, value: mine_tx(
-            cls.erc20feetoken.functions.transferFrom(fromAccount, to, value).transact({'from': sender}))
+            cls.feetoken.functions.transferFrom(fromAccount, to, value).transact({'from': sender}))
 
         cls.state_setAssociatedContract = lambda self, sender, addr: mine_tx(
-            cls.erc20feestate.functions.setAssociatedContract(addr).transact({'from': sender}))
+            cls.feestate.functions.setAssociatedContract(addr).transact({'from': sender}))
         cls.state_setAllowance = lambda self, sender, frm, to, val: mine_tx(
-            cls.erc20feestate.functions.setAllowance(frm, to, val).transact({'from': sender}))
+            cls.feestate.functions.setAllowance(frm, to, val).transact({'from': sender}))
         cls.state_setBalance = lambda self, sender, acc, val: mine_tx(
-            cls.erc20feestate.functions.setBalance(acc, val).transact({'from': sender}))
+            cls.feestate.functions.setBalance(acc, val).transact({'from': sender}))
         cls.state_setTotalSupply = lambda self, sender, val: mine_tx(
-            cls.erc20feestate.functions.setTotalSupply(val).transact({'from': sender}))
+            cls.feestate.functions.setTotalSupply(val).transact({'from': sender}))
 
-        cls.state_associatedContract = lambda self: cls.erc20feestate.functions.associatedContract().call()
-        cls.state_totalSupply = lambda self: cls.erc20feestate.functions.totalSupply().call()
-        cls.state_balanceOf = lambda self, acc: cls.erc20feestate.functions.balanceOf(acc).call()
-        cls.state_allowance = lambda self, frm, to: cls.erc20feestate.functions.allowance(frm, to).call()
-        cls.state_frozen = lambda self, acc: cls.erc20feestate.functions.isFrozen(acc).call()
-        cls.state_feePool = lambda self: cls.erc20feestate.functions.feePool().call()
+        cls.state_associatedContract = lambda self: cls.feestate.functions.associatedContract().call()
+        cls.state_totalSupply = lambda self: cls.feestate.functions.totalSupply().call()
+        cls.state_balanceOf = lambda self, acc: cls.feestate.functions.balanceOf(acc).call()
+        cls.state_allowance = lambda self, frm, to: cls.feestate.functions.allowance(frm, to).call()
+        cls.state_frozen = lambda self, acc: cls.feestate.functions.isFrozen(acc).call()
+        cls.state_feePool = lambda self: cls.feestate.functions.feePool().call()
 
     def test_constructor(self):
         self.assertEqual(self.tok_name(), "Test Token")
         self.assertEqual(self.tok_symbol(), "TEST")
         self.assertEqual(self.tok_totalSupply(), 1000 * UNIT)
         self.assertEqual(self.tok_balanceOf(MASTER), 1000 * UNIT)
-        self.assertEquals(self.tok_state(), self.erc20feestate.address)
+        self.assertEquals(self.tok_state(), self.feestate.address)
 
     def test_change_state(self):
         new_state = ZERO_ADDRESS
@@ -268,8 +269,8 @@ class TestERC20FeeState(unittest.TestCase):
         # assert an invalid state reverts when calling functions that are part of state
         self.assertReverts(self.tok_totalSupply)
 
-        valid_state = deploy_state('ERC20FeeState', self.compiled, MASTER, MASTER, 100 * UNIT, MASTER,
-                                   self.erc20feetoken.address)
+        valid_state = deploy_state('FeeTokenState', self.compiled, MASTER, MASTER, 100 * UNIT, MASTER,
+                                   self.feetoken.address)
         self.tok_set_state(MASTER, valid_state.address)
         self.assertEqual(self.tok_totalSupply(), 100 * UNIT)
 
@@ -281,8 +282,8 @@ class TestERC20FeeState(unittest.TestCase):
         self.assertReverts(self.tok_transfer, MASTER, DUMMY, UNIT)
 
         valid_token, txr = attempt_deploy(
-            self.compiled, 'ERC20FeeToken', MASTER,
-            ["Test2", "TEST2", MASTER, UNIT // 100, self.fee_beneficiary, self.erc20feestate.address,
+            self.compiled, 'ExternStateProxyFeeToken', MASTER,
+            ["Test2", "TEST2", MASTER, UNIT // 100, self.fee_beneficiary, self.feestate.address,
              MASTER]
         )
         fake_proxy, _ = attempt_deploy(self.compiled, 'FakeProxy', MASTER, [])
@@ -298,8 +299,8 @@ class TestERC20FeeState(unittest.TestCase):
 
     def test_balances_remain_after_swap(self):
         valid_token, txr = attempt_deploy(  # initial supply and beneficiary don't have to be set, as state exists
-            self.compiled, 'ERC20FeeToken', MASTER,
-            ["Test2", "TEST2", ZERO_ADDRESS, UNIT // 100, self.fee_beneficiary, self.erc20feestate.address, MASTER]
+            self.compiled, 'ExternStateProxyFeeToken', MASTER,
+            ["Test2", "TEST2", ZERO_ADDRESS, UNIT // 100, self.fee_beneficiary, self.feestate.address, MASTER]
         )
         fake_proxy, _ = attempt_deploy(self.compiled, 'FakeProxy', MASTER, [])
         mine_tx(valid_token.functions.setProxy(fake_proxy.address).transact({'from': MASTER}))
@@ -339,8 +340,8 @@ class TestERC20FeeState(unittest.TestCase):
 
     def test_allowances(self):
         valid_token, txr = attempt_deploy(  # initial supply and beneficiary don't have to be set, as state exists
-            self.compiled, 'ERC20FeeToken', MASTER,
-            ["Test2", "TEST2", ZERO_ADDRESS, UNIT // 100, self.fee_beneficiary, self.erc20feestate.address, MASTER]
+            self.compiled, 'ExternStateProxyFeeToken', MASTER,
+            ["Test2", "TEST2", ZERO_ADDRESS, UNIT // 100, self.fee_beneficiary, self.feestate.address, MASTER]
         )
         fake_proxy, _ = attempt_deploy(self.compiled, 'FakeProxy', MASTER, [])
         mine_tx(valid_token.functions.setProxy(fake_proxy.address).transact({'from': MASTER}))
