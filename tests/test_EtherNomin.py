@@ -1,14 +1,18 @@
 import unittest
+import time
 
+import utils.generalutils
+from utils.generalutils import to_seconds
 from utils.deployutils import W3, UNIT, MASTER, DUMMY, ETHER
 from utils.deployutils import compile_contracts, attempt_deploy, mine_tx
 from utils.deployutils import take_snapshot, restore_snapshot, fast_forward
 from utils.testutils import assertReverts, block_time, send_value, get_eth_balance
 from utils.testutils import generate_topic_event_map, get_event_data_from_log
-
+from utils.testutils import ZERO_ADDRESS
 
 ETHERNOMIN_SOURCE = "tests/contracts/PublicEtherNomin.sol"
 FAKECOURT_SOURCE = "tests/contracts/FakeCourt.sol"
+PROXY_SOURCE = "contracts/Proxy.sol"
 
 
 def setUpModule():
@@ -22,8 +26,11 @@ def tearDownModule():
 class TestEtherNomin(unittest.TestCase):
     def setUp(self):
         self.snapshot = take_snapshot()
+        utils.generalutils.time_fast_forwarded = 0
+        self.initial_time = round(time.time())
         # Reset the price at the start of tests so that it's never stale.
-        self.updatePrice(self.oracle(), self.etherPrice())
+        self.updatePrice(self.oracle(), self.etherPrice(), self.now_block_time() + 1)
+        fast_forward(2)
         # Reset the liquidation timestamp so that it's never active.
         owner = self.owner()
         self.forceLiquidation(owner)
@@ -32,11 +39,17 @@ class TestEtherNomin(unittest.TestCase):
     def tearDown(self):
         restore_snapshot(self.snapshot)
 
+    def test_time_elapsed(self):
+        return utils.generalutils.time_fast_forwarded + (round(time.time()) - self.initial_time)
+
+    def now_block_time(self):
+        return block_time() + self.test_time_elapsed()
+
     @classmethod
     def setUpClass(cls):
         cls.assertReverts = assertReverts
 
-        compiled = compile_contracts([ETHERNOMIN_SOURCE, FAKECOURT_SOURCE],
+        compiled = compile_contracts([ETHERNOMIN_SOURCE, FAKECOURT_SOURCE, PROXY_SOURCE],
                                      remappings=['""=contracts'])
         cls.nomin_abi = compiled['PublicEtherNomin']['abi']
         cls.nomin_event_dict = generate_topic_event_map(cls.nomin_abi)
@@ -46,19 +59,34 @@ class TestEtherNomin(unittest.TestCase):
         cls.nomin_beneficiary = W3.eth.accounts[3]
         cls.nomin_owner = W3.eth.accounts[0]
 
-        cls.nomin, cls.construction_txr = attempt_deploy(compiled, 'PublicEtherNomin', MASTER,
-                                                         [cls.nomin_havven, cls.nomin_oracle, cls.nomin_beneficiary,
-                                                          1000 * UNIT, cls.nomin_owner])
-        cls.construction_price_time = cls.nomin.functions.lastPriceUpdate().call()
+        cls.nomin_real, cls.construction_txr = attempt_deploy(compiled, 'PublicEtherNomin', MASTER,
+                                                              [cls.nomin_havven, cls.nomin_oracle,
+                                                               cls.nomin_beneficiary,
+                                                               1000 * UNIT, cls.nomin_owner, ZERO_ADDRESS])
+        cls.construction_price_time = cls.nomin_real.functions.lastPriceUpdate().call()
+        cls.initial_time = cls.construction_price_time
 
         cls.fake_court, _ = attempt_deploy(compiled, 'FakeCourt', MASTER, [])
 
-        cls.fake_court.setNomin = lambda sender, new_nomin: mine_tx(cls.fake_court.functions.setNomin(new_nomin).transact({'from': sender}))
-        cls.fake_court.setConfirming = lambda sender, target, status: mine_tx(cls.fake_court.functions.setConfirming(target, status).transact({'from': sender}))
-        cls.fake_court.setVotePasses = lambda sender, target, status: mine_tx(cls.fake_court.functions.setVotePasses(target, status).transact({'from': sender}))
-        cls.fake_court.confiscateBalance = lambda sender, target: mine_tx(cls.fake_court.functions.confiscateBalance(target).transact({'from': sender}))
-        cls.fake_court.setNomin(W3.eth.accounts[0], cls.nomin.address)
-        mine_tx(cls.nomin.functions.setCourt(cls.fake_court.address).transact({'from': cls.nomin_owner}))
+        cls.fake_court.setNomin = lambda sender, new_nomin: mine_tx(
+            cls.fake_court.functions.setNomin(new_nomin).transact({'from': sender}))
+        cls.fake_court.setConfirming = lambda sender, target, status: mine_tx(
+            cls.fake_court.functions.setConfirming(target, status).transact({'from': sender}))
+        cls.fake_court.setVotePasses = lambda sender, target, status: mine_tx(
+            cls.fake_court.functions.setVotePasses(target, status).transact({'from': sender}))
+        cls.fake_court.setTargetMotionID = lambda sender, target, motion_id: mine_tx(
+            cls.fake_court.functions.setTargetMotionID(target, motion_id).transact({'from': sender}))
+        cls.fake_court.confiscateBalance = lambda sender, target: mine_tx(
+            cls.fake_court.functions.confiscateBalance(target).transact({'from': sender}))
+        cls.fake_court.setNomin(W3.eth.accounts[0], cls.nomin_real.address)
+
+        cls.nomin_proxy, _ = attempt_deploy(compiled, 'Proxy',
+                                            MASTER, [cls.nomin_real.address, cls.nomin_owner])
+        mine_tx(cls.nomin_real.functions.setProxy(cls.nomin_proxy.address).transact({'from': cls.nomin_owner}))
+        #cls.nomin = W3.eth.contract(address=cls.nomin_proxy.address, abi=compiled['PublicEtherNomin']['abi'])
+        cls.nomin = cls.nomin_real
+
+        mine_tx(cls.nomin_real.functions.setCourt(cls.fake_court.address).transact({'from': cls.nomin_owner}))
 
         cls.owner = lambda self: cls.nomin.functions.owner().call()
         cls.oracle = lambda self: cls.nomin.functions.oracle().call()
@@ -69,17 +97,26 @@ class TestEtherNomin(unittest.TestCase):
         cls.liquidationPeriod = lambda self: cls.nomin.functions.liquidationPeriod().call()
         cls.liquidationTimestamp = lambda self: cls.nomin.functions.liquidationTimestamp().call()
         cls.etherPrice = lambda self: cls.nomin.functions.etherPrice().call()
-        cls.isFrozen = lambda self, address: cls.nomin.functions.isFrozen(address).call()
+        cls.frozen = lambda self, address: cls.nomin.functions.frozen(address).call()
         cls.lastPriceUpdate = lambda self: cls.nomin.functions.lastPriceUpdate().call()
         cls.stalePeriod = lambda self: cls.nomin.functions.stalePeriod().call()
 
-        cls.setOwner = lambda self, sender, address: mine_tx(cls.nomin.functions.setOwner(address).transact({'from': sender}))
-        cls.setOracle = lambda self, sender, address: mine_tx(cls.nomin.functions.setOracle(address).transact({'from': sender}))
-        cls.setCourt = lambda self, sender, address: mine_tx(cls.nomin.functions.setCourt(address).transact({'from': sender}))
-        cls.setBeneficiary = lambda self, sender, address: mine_tx(cls.nomin.functions.setBeneficiary(address).transact({'from': sender}))
-        cls.setPoolFeeRate = lambda self, sender, rate: mine_tx(cls.nomin.functions.setPoolFeeRate(rate).transact({'from': sender}))
-        cls.updatePrice = lambda self, sender, price: mine_tx(cls.nomin.functions.updatePrice(price).transact({'from': sender}))
-        cls.setStalePeriod = lambda self, sender, period: mine_tx(cls.nomin.functions.setStalePeriod(period).transact({'from': sender}))
+        cls.nominateOwner = lambda self, sender, address: mine_tx(
+            cls.nomin.functions.nominateOwner(address).transact({'from': sender}))
+        cls.acceptOwnership = lambda self, sender: mine_tx(
+            cls.nomin.functions.acceptOwnership().transact({'from': sender}))
+        cls.setOracle = lambda self, sender, address: mine_tx(
+            cls.nomin.functions.setOracle(address).transact({'from': sender}))
+        cls.setCourt = lambda self, sender, address: mine_tx(
+            cls.nomin.functions.setCourt(address).transact({'from': sender}))
+        cls.setBeneficiary = lambda self, sender, address: mine_tx(
+            cls.nomin.functions.setBeneficiary(address).transact({'from': sender}))
+        cls.setPoolFeeRate = lambda self, sender, rate: mine_tx(
+            cls.nomin.functions.setPoolFeeRate(rate).transact({'from': sender}))
+        cls.updatePrice = lambda self, sender, price, timeSent: mine_tx(
+            cls.nomin_real.functions.updatePrice(price, timeSent).transact({'from': sender}))
+        cls.setStalePeriod = lambda self, sender, period: mine_tx(
+            cls.nomin.functions.setStalePeriod(period).transact({'from': sender}))
 
         cls.fiatValue = lambda self, eth: cls.nomin.functions.fiatValue(eth).call()
         cls.fiatBalance = lambda self: cls.nomin.functions.fiatBalance().call()
@@ -91,28 +128,40 @@ class TestEtherNomin(unittest.TestCase):
         cls.purchaseCostEther = lambda self, n: cls.nomin.functions.purchaseCostEther(n).call()
         cls.saleProceedsFiat = lambda self, n: cls.nomin.functions.saleProceedsFiat(n).call()
         cls.saleProceedsEther = lambda self, n: cls.nomin.functions.saleProceedsEther(n).call()
-        cls.saleProceedsEtherAllowStale = lambda self, n: cls.nomin.functions.publicSaleProceedsEtherAllowStale(n).call()
+        cls.saleProceedsEtherAllowStale = lambda self, n: cls.nomin.functions.publicSaleProceedsEtherAllowStale(
+            n).call()
         cls.priceIsStale = lambda self: cls.nomin.functions.priceIsStale().call()
         cls.isLiquidating = lambda self: cls.nomin.functions.isLiquidating().call()
         cls.canSelfDestruct = lambda self: cls.nomin.functions.canSelfDestruct().call()
 
         cls.transferPlusFee = lambda self, value: cls.nomin.functions.transferPlusFee(value).call()
-        cls.transfer = lambda self, sender, recipient, value: mine_tx(cls.nomin.functions.transfer(recipient, value).transact({'from': sender}))
-        cls.transferFrom = lambda self, sender, fromAccount, to, value: mine_tx(cls.nomin.functions.transferFrom(fromAccount, to, value).transact({'from': sender}))
-        cls.approve = lambda self, sender, spender, value: mine_tx(cls.nomin.functions.approve(spender, value).transact({'from': sender}))
-        cls.issue = lambda self, sender, n, value: mine_tx(cls.nomin.functions.issue(n).transact({'from': sender, 'value': value}))
-        cls.burn = lambda self, sender, n: mine_tx(cls.nomin.functions.burn(n).transact({'from': sender}))
-        cls.buy = lambda self, sender, n, value: mine_tx(cls.nomin.functions.buy(n).transact({'from': sender, 'value': value}))
-        cls.sell = lambda self, sender, n: mine_tx(cls.nomin.functions.sell(n).transact({'from': sender, 'gasPrice': 10}))
+        cls.transfer = lambda self, sender, recipient, value: mine_tx(
+            cls.nomin.functions.transfer(recipient, value).transact({'from': sender}))
+        cls.transferFrom = lambda self, sender, fromAccount, to, value: mine_tx(
+            cls.nomin.functions.transferFrom(fromAccount, to, value).transact({'from': sender}))
+        cls.approve = lambda self, sender, spender, value: mine_tx(
+            cls.nomin.functions.approve(spender, value).transact({'from': sender}))
+        cls.replenishPool = lambda self, sender, n, value: mine_tx(
+            cls.nomin.functions.replenishPool(n).transact({'from': sender, 'value': value}))
+        cls.diminishPool = lambda self, sender, n: mine_tx(cls.nomin.functions.diminishPool(n).transact({'from': sender}))
+        cls.buy = lambda self, sender, n, value: mine_tx(
+            cls.nomin.functions.buy(n).transact({'from': sender, 'value': value}))
+        cls.sell = lambda self, sender, n: mine_tx(
+            cls.nomin.functions.sell(n).transact({'from': sender, 'gasPrice': 10}))
 
-        cls.forceLiquidation = lambda self, sender: mine_tx(cls.nomin.functions.forceLiquidation().transact({'from': sender}))
+        cls.forceLiquidation = lambda self, sender: mine_tx(
+            cls.nomin.functions.forceLiquidation().transact({'from': sender}))
         cls.liquidate = lambda self, sender: mine_tx(cls.nomin.functions.liquidate().transact({'from': sender}))
-        cls.extendLiquidationPeriod = lambda self, sender, extension: mine_tx(cls.nomin.functions.extendLiquidationPeriod(extension).transact({'from': sender}))
-        cls.terminateLiquidation = lambda self, sender: mine_tx(cls.nomin.functions.terminateLiquidation().transact({'from': sender}))
+        cls.extendLiquidationPeriod = lambda self, sender, extension: mine_tx(
+            cls.nomin.functions.extendLiquidationPeriod(extension).transact({'from': sender}))
+        cls.terminateLiquidation = lambda self, sender: mine_tx(
+            cls.nomin.functions.terminateLiquidation().transact({'from': sender}))
         cls.selfDestruct = lambda self, sender: mine_tx(cls.nomin.functions.selfDestruct().transact({'from': sender}))
 
-        cls.confiscateBalance = lambda self, sender, target: mine_tx(cls.nomin.functions.confiscateBalance(target).transact({'from': sender}))
-        cls.unfreezeAccount = lambda self, sender, target: mine_tx(cls.nomin.functions.unfreezeAccount(target).transact({'from': sender}))
+        cls.confiscateBalance = lambda self, sender, target: mine_tx(
+            cls.nomin.functions.confiscateBalance(target).transact({'from': sender}))
+        cls.unfreezeAccount = lambda self, sender, target: mine_tx(
+            cls.nomin.functions.unfreezeAccount(target).transact({'from': sender}))
 
         cls.name = lambda self: cls.nomin.functions.name().call()
         cls.symbol = lambda self: cls.nomin.functions.symbol().call()
@@ -122,9 +171,12 @@ class TestEtherNomin(unittest.TestCase):
         cls.feePool = lambda self: cls.nomin.functions.feePool().call()
         cls.feeAuthority = lambda self: cls.nomin.functions.feeAuthority().call()
 
-        cls.debugWithdrawAllEther = lambda self, sender, recipient: mine_tx(cls.nomin.functions.debugWithdrawAllEther(recipient).transact({'from': sender}))
-        cls.debugEmptyFeePool = lambda self, sender: mine_tx(cls.nomin.functions.debugEmptyFeePool().transact({'from': sender}))
-        cls.debugFreezeAccount = lambda self, sender, target: mine_tx(cls.nomin.functions.debugFreezeAccount(target).transact({'from': sender}))
+        cls.debugWithdrawAllEther = lambda self, sender, recipient: mine_tx(
+            cls.nomin.functions.debugWithdrawAllEther(recipient).transact({'from': sender}))
+        cls.debugEmptyFeePool = lambda self, sender: mine_tx(
+            cls.nomin.functions.debugEmptyFeePool().transact({'from': sender}))
+        cls.debugFreezeAccount = lambda self, sender, target: mine_tx(
+            cls.nomin.functions.debugFreezeAccount(target).transact({'from': sender}))
 
     def test_constructor(self):
         # Nomin-specific members
@@ -132,31 +184,32 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.oracle(), self.nomin_oracle)
         self.assertEqual(self.beneficiary(), self.nomin_beneficiary)
         self.assertEqual(self.etherPrice(), 1000 * UNIT)
-        self.assertEqual(self.stalePeriod(), 2 * 24 * 60 * 60) # default two days
+        self.assertEqual(self.stalePeriod(), 2 * 24 * 60 * 60)  # default two days
         self.assertEqual(self.liquidationTimestamp(), 2**256 - 1)
-        self.assertEqual(self.liquidationPeriod(), 90 * 24 * 60 * 60) # default ninety days
-        self.assertEqual(self.poolFeeRate(), UNIT / 200) # default fifty basis points
+        self.assertEqual(self.liquidationPeriod(), 90 * 24 * 60 * 60)  # default ninety days
+        self.assertEqual(self.poolFeeRate(), UNIT / 200)  # default fifty basis points
         self.assertEqual(self.nominPool(), 0)
         construct_time = block_time(self.construction_txr.blockNumber)
         self.assertEqual(construct_time, self.construction_price_time)
-        self.assertTrue(self.isFrozen(self.nomin.address))
+        self.assertTrue(self.frozen(self.nomin_real.address))
 
-        # ERC20FeeToken members
+        # ExternStateProxyFeeToken members
         self.assertEqual(self.name(), "Ether-Backed USD Nomins")
         self.assertEqual(self.symbol(), "eUSD")
         self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.balanceOf(MASTER), 0)
-        self.assertEqual(self.transferFeeRate(), 2 * UNIT // 1000)
+        self.assertEqual(self.transferFeeRate(), 15 * UNIT // 10000)
         self.assertEqual(self.feeAuthority(), self.nomin_havven)
+        self.assertEqual(self.nomin.functions.decimals().call(), 18)
 
     def test_getSetOwner(self):
         pre_owner = self.owner()
         new_owner = DUMMY
 
-        # Only the owner must be able to set the oracle.
-        self.assertReverts(self.setOwner, new_owner, new_owner)
-
-        self.setOwner(pre_owner, new_owner)
+        # Only the owner must be able to set the owner.
+        self.assertReverts(self.nominateOwner, new_owner, new_owner)
+        self.nominateOwner(pre_owner, new_owner)
+        self.acceptOwnership(new_owner)
         self.assertEqual(self.owner(), new_owner)
 
     def test_getSetOracle(self):
@@ -216,57 +269,91 @@ class TestEtherNomin(unittest.TestCase):
     def test_updatePrice(self):
         owner = self.owner()
         pre_price = self.etherPrice()
-        new_price = 10**8 * UNIT # one hundred million dollar ethers $$$$$$
-        new_price2 = UNIT // 10**6 # one ten thousandth of a cent ethers :(
+        new_price = 10**8 * UNIT  # one hundred million dollar ethers $$$$$$
+        new_price2 = UNIT // 10**6  # one ten thousandth of a cent ethers :(
         pre_oracle = self.oracle()
         new_oracle = DUMMY
 
         # Only the oracle must be able to set the current price.
-        self.assertReverts(self.updatePrice, new_oracle, new_price)
+        self.assertReverts(self.updatePrice, new_oracle, new_price, self.now_block_time())
 
         # Check if everything works with nothing in the pool.
-        tx_receipt = self.updatePrice(pre_oracle, new_price)
+        t = self.now_block_time()
+        tx_receipt = self.updatePrice(pre_oracle, new_price, t)
         tx_time = W3.eth.getBlock(tx_receipt.blockNumber)['timestamp']
-        self.assertEqual(self.lastPriceUpdate(), tx_time)
+        fast_forward(2)
+        self.assertEqual(self.lastPriceUpdate(), t)
         self.assertEqual(self.etherPrice(), new_price)
 
         self.setOracle(owner, new_oracle)
 
-        self.assertReverts(self.updatePrice, pre_oracle, pre_price)
+        self.assertReverts(self.updatePrice, pre_oracle, pre_price, self.now_block_time())
 
-        tx_receipt = self.updatePrice(new_oracle, new_price2)
+        t = self.now_block_time()
+        tx_receipt = self.updatePrice(new_oracle, new_price2, t)
         tx_time = W3.eth.getBlock(tx_receipt.blockNumber)['timestamp']
-        self.assertEqual(self.lastPriceUpdate(), tx_time)
+        fast_forward(2)
+
+        self.assertEqual(self.lastPriceUpdate(), t)
         self.assertEqual(self.etherPrice(), new_price2)
 
         # Check if everything works with something in the pool.
-        self.updatePrice(new_oracle, UNIT)
+        self.updatePrice(new_oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         backing = self.etherValue(10 * UNIT)
-        self.issue(owner, UNIT, backing)
+        self.replenishPool(owner, UNIT, backing)
 
-        tx_receipt = self.updatePrice(new_oracle, pre_price)
+        t = self.now_block_time()
+        tx_receipt = self.updatePrice(new_oracle, pre_price, t)
+        fast_forward(2)
         tx_time = W3.eth.getBlock(tx_receipt.blockNumber)['timestamp']
-        self.assertEqual(self.lastPriceUpdate(), tx_time)
+        self.assertEqual(self.lastPriceUpdate(), t)
         self.assertEqual(self.etherPrice(), pre_price)
+
+        # Check that an old transaction doesn't overwrite a new one.
+        t = self.now_block_time()
+        tx_receipt = self.updatePrice(new_oracle, pre_price, t)
+        tx_time = W3.eth.getBlock(tx_receipt.blockNumber)['timestamp']
+        self.assertEqual(self.lastPriceUpdate(), t)
+        self.assertEqual(self.etherPrice(), pre_price)
+        # A transaction that was sent 10 seconds before the above one should fail.
+        self.assertReverts(self.updatePrice, new_oracle, new_price2, t - 10)
+        fast_forward(2)
+
+        # Check that a transaction with the same sentTime doesn't overwrite the most recently received one.
+        t = self.now_block_time()
+        tx_receipt = self.updatePrice(new_oracle, pre_price, t)
+        tx_time = W3.eth.getBlock(tx_receipt.blockNumber)['timestamp']
+        self.assertEqual(self.lastPriceUpdate(), t)
+        self.assertEqual(self.etherPrice(), pre_price)
+        # A transaction that was sent at the same time as the last one should fail.
+        self.assertReverts(self.updatePrice, new_oracle, new_price2, t)
+        # A transaction send more than 10 minutes in the future should not work.
+        self.assertReverts(self.updatePrice, new_oracle, new_price2, t + to_seconds(minutes=10) + 10)
+        # ...but 9 minutes should work.
+        self.updatePrice(new_oracle, new_price2, t + to_seconds(minutes=9))
 
     def test_fiatValue(self):
         oracle = self.oracle()
 
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.fiatValue(ETHER), ETHER)
         self.assertEqual(self.fiatValue(777 * ETHER), 777 * ETHER)
         self.assertEqual(self.fiatValue(ETHER // 777), ETHER // 777)
         self.assertEqual(self.fiatValue(10**8 * ETHER), 10**8 * ETHER)
         self.assertEqual(self.fiatValue(ETHER // 10**12), ETHER // 10**12)
 
-        self.updatePrice(oracle, 10**8 * UNIT)
+        self.updatePrice(oracle, 10**8 * UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.fiatValue(ETHER), 10**8 * ETHER)
         self.assertEqual(self.fiatValue(317 * ETHER), 317 * 10**8 * ETHER)
         self.assertEqual(self.fiatValue(ETHER // 317), 10**8 * (ETHER // 317))
         self.assertEqual(self.fiatValue(10**8 * ETHER), 10**16 * ETHER)
         self.assertEqual(self.fiatValue(ETHER // 10**12), ETHER // 10**4)
 
-        self.updatePrice(oracle, UNIT // 10**12)
+        self.updatePrice(oracle, UNIT // 10**12, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.fiatValue(ETHER), ETHER // 10**12)
         self.assertEqual(self.fiatValue(10**15 * ETHER), 10**3 * ETHER)
         self.assertEqual(self.fiatValue((7 * ETHER) // 3), ((7 * ETHER) // 3) // 10**12)
@@ -276,26 +363,32 @@ class TestEtherNomin(unittest.TestCase):
         oracle = self.oracle()
         pre_price = self.etherPrice()
 
-        send_value(owner, self.nomin.address, ETHER)
+        send_value(owner, self.nomin_real.address, ETHER // 2)
+        send_value(owner, self.nomin.address, ETHER // 2)
         self.assertEqual(self.fiatBalance(), pre_price)
-        self.updatePrice(oracle, UNIT // 10**12)
+        self.updatePrice(oracle, UNIT // 10**12, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.fiatBalance(), UNIT // 10**12)
-        self.updatePrice(oracle, 300 * UNIT)
+        self.updatePrice(oracle, 300 * UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.fiatBalance(), 300 * UNIT)
-        send_value(owner, self.nomin.address, ETHER)
+        send_value(owner, self.nomin_real.address, ETHER // 2)
+        send_value(owner, self.nomin.address, ETHER // 2)
         self.assertEqual(self.fiatBalance(), 600 * UNIT)
 
     def test_etherValue(self):
         oracle = self.oracle()
 
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.etherValue(UNIT), ETHER)
         self.assertEqual(self.etherValue(777 * UNIT), 777 * ETHER)
         self.assertEqual(self.etherValue(UNIT // 777), ETHER // 777)
         self.assertEqual(self.etherValue(10**8 * UNIT), 10**8 * ETHER)
         self.assertEqual(self.etherValue(UNIT // 10**12), ETHER // 10**12)
 
-        self.updatePrice(oracle, 10 * UNIT)
+        self.updatePrice(oracle, 10 * UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.etherValue(UNIT), ETHER // 10)
         self.assertEqual(self.etherValue(2 * UNIT), ETHER // 5)
 
@@ -311,22 +404,26 @@ class TestEtherNomin(unittest.TestCase):
         self.assertReverts(self.collateralisationRatio)
 
         # Set the ether price to $1, and issue one nomin against 2 ether.
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, UNIT, 2 * ETHER)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, UNIT, 2 * ETHER)
         self.assertEqual(self.collateralisationRatio(), 2 * UNIT)
 
         # Set the ether price to $2, now the collateralisation ratio should double to 4.
-        self.updatePrice(oracle, 2 * UNIT)
+        self.updatePrice(oracle, 2 * UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.collateralisationRatio(), 4 * UNIT)
 
         # Now set the ether price to 50 cents, so that the collateralisation is exactly 1
-        self.updatePrice(oracle, UNIT // 2)
+        self.updatePrice(oracle, UNIT // 2, self.now_block_time())
+        fast_forward(2)
         # (this should not trigger liquidation)
         self.assertFalse(self.isLiquidating())
         self.assertEqual(self.collateralisationRatio(), UNIT)
 
         # Now double the ether in the contract to 2.
-        send_value(owner, self.nomin.address, 2 * ETHER)
+        send_value(owner, self.nomin.address, ETHER)
+        send_value(owner, self.nomin_real.address, ETHER)
         self.assertEqual(self.collateralisationRatio(), 2 * UNIT)
 
     def test_poolFeeIncurred(self):
@@ -368,7 +465,8 @@ class TestEtherNomin(unittest.TestCase):
 
         self.assertEqual(self.purchaseCostEther(0), 0)
 
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.purchaseCostEther(UNIT), UNIT + poolFeeRate)
         self.assertEqual(self.purchaseCostEther(UNIT // 2), (UNIT + poolFeeRate) // 2)
         self.setPoolFeeRate(owner, UNIT // 10**7)
@@ -376,14 +474,15 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.purchaseCostEther(100 * UNIT), 100 * (UNIT + UNIT // 10**7))
 
         self.setPoolFeeRate(owner, poolFeeRate)
-        self.updatePrice(oracle, UNIT // 2)
+        self.updatePrice(oracle, UNIT // 2, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.purchaseCostEther(UNIT // 2), UNIT + poolFeeRate)
         self.assertEqual(self.purchaseCostEther(3 * UNIT), 6 * (UNIT + poolFeeRate))
 
     def test_purchaseCostEtherShoppingSpree(self):
         owner = self.owner()
         oracle = self.oracle()
-        self.issue(owner, 800000 * UNIT, 8 * 10**9 * UNIT)
+        self.replenishPool(owner, 800000 * UNIT, 8 * 10**9 * UNIT)
 
         price_multiples = [12398, 1.2384889, 7748.22, 0.238838, 0.00049944, 5.7484, 87.2211111]
         qty_multiples = [2.3, 84.4828, 284.10002, 0.4992, 105.289299991, 7.651948, 0.01, 100000]
@@ -397,7 +496,8 @@ class TestEtherNomin(unittest.TestCase):
                 price = int(price_mult * UNIT)
                 qty = int(qty_mult * UNIT)
                 total_qty += qty
-                self.updatePrice(oracle, price)
+                self.updatePrice(oracle, price, self.now_block_time())
+                fast_forward(2)
                 cost = self.purchaseCostEther(qty)
                 total_cost += cost
                 self.buy(owner, qty, cost)
@@ -434,7 +534,8 @@ class TestEtherNomin(unittest.TestCase):
 
         self.assertEqual(self.saleProceedsEther(0), 0)
 
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.saleProceedsEther(UNIT), UNIT - poolFeeRate)
         self.assertEqual(self.saleProceedsEther(UNIT // 2), (UNIT - poolFeeRate) // 2)
         self.setPoolFeeRate(owner, UNIT // 10**7)
@@ -442,7 +543,8 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.saleProceedsEther(100 * UNIT), 100 * (UNIT - UNIT // 10**7))
 
         self.setPoolFeeRate(owner, poolFeeRate)
-        self.updatePrice(oracle, UNIT // 2)
+        self.updatePrice(oracle, UNIT // 2, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(self.saleProceedsEther(UNIT // 2), UNIT - poolFeeRate)
         self.assertEqual(self.saleProceedsEther(3 * UNIT), 6 * (UNIT - poolFeeRate))
 
@@ -455,7 +557,7 @@ class TestEtherNomin(unittest.TestCase):
         oracle = self.oracle()
 
         initial_qty = 800000 * UNIT
-        self.issue(owner, initial_qty, 8 * 10**9 * UNIT)
+        self.replenishPool(owner, initial_qty, 8 * 10**9 * UNIT)
         self.buy(owner, initial_qty, self.purchaseCostEther(initial_qty))
 
         price_multiples = [12398, 1.2384889, 7748.22, 0.238838, 0.00049944, 5.7484, 87.2211111]
@@ -470,7 +572,8 @@ class TestEtherNomin(unittest.TestCase):
                 price = int(price_mult * UNIT)
                 qty = int(qty_mult * UNIT)
                 total_qty += qty
-                self.updatePrice(oracle, price)
+                self.updatePrice(oracle, price, self.now_block_time())
+                fast_forward(2)
                 proceeds = self.saleProceedsEther(qty)
                 total_proceeds += proceeds
                 self.sell(owner, qty)
@@ -484,8 +587,8 @@ class TestEtherNomin(unittest.TestCase):
         oracle = self.oracle()
         owner = self.owner()
         stale_period = self.stalePeriod()
-
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         # Price is not stale immediately following an update.
         self.assertFalse(self.priceIsStale())
 
@@ -498,26 +601,27 @@ class TestEtherNomin(unittest.TestCase):
         self.assertFalse(self.priceIsStale())
 
         # Price becomes stale immediately after the period has elapsed.
-        fast_forward(seconds=11)
+        fast_forward(seconds=20)
         self.assertTrue(self.priceIsStale())
 
         # Price stays stale for ages.
         fast_forward(seconds=100 * stale_period)
         self.assertTrue(self.priceIsStale())
 
-        self.updatePrice(oracle, UNIT)
-        self.assertFalse(self.priceIsStale()) 
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.assertFalse(self.priceIsStale())
 
         # Lengthening stale periods should not trigger staleness.
         self.setStalePeriod(owner, 2 * stale_period)
-        self.assertFalse(self.priceIsStale()) 
+        self.assertFalse(self.priceIsStale())
 
         # Shortening them to longer than the current elapsed period should not trigger staleness.
         self.setStalePeriod(owner, stale_period)
         self.assertFalse(self.priceIsStale())
 
         # Shortening to shorter than the current elapsed period should trigger staleness.
-        fast_forward(seconds= 3 * stale_period // 4)
+        fast_forward(seconds=3 * stale_period // 4)
         self.setStalePeriod(owner, stale_period // 2)
         self.assertTrue(self.priceIsStale())
 
@@ -536,17 +640,20 @@ class TestEtherNomin(unittest.TestCase):
 
         # Set up target balance to be confiscatable for later testing.
         self.assertEqual(self.court(), self.fake_court.address)
-        self.fake_court.setConfirming(owner, target, True)
-        self.fake_court.setVotePasses(owner, target, True)
+        motion_id = 1
+        self.fake_court.setTargetMotionID(owner, target, motion_id)
+        self.fake_court.setConfirming(owner, motion_id, True)
+        self.fake_court.setVotePasses(owner, motion_id, True)
 
         # Create some nomins and set a convenient price.
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         pce = self.purchaseCostEther(UNIT)
-        self.issue(owner, 3 * UNIT, 7 * UNIT)
+        self.replenishPool(owner, 3 * UNIT, 7 * UNIT)
         self.buy(owner, UNIT, pce)
 
         # Enter stale period.
-        fast_forward(seconds=10*self.stalePeriod())
+        fast_forward(seconds=10 * self.stalePeriod())
         self.assertTrue(self.priceIsStale())
 
         # These calls should work if the price is stale.
@@ -560,7 +667,7 @@ class TestEtherNomin(unittest.TestCase):
         self.liquidationTimestamp()
         self.etherPrice()
         self.lastPriceUpdate()
-        self.isFrozen(self.nomin.address)
+        self.frozen(self.nomin_real.address)
         self.setOracle(owner, oracle)
         self.setCourt(owner, court)
         self.setBeneficiary(owner, beneficiary)
@@ -573,12 +680,12 @@ class TestEtherNomin(unittest.TestCase):
         self.saleProceedsFiat(UNIT)
         self.priceIsStale()
         self.isLiquidating()
-        self.assertFalse(self.isFrozen(MASTER))
+        self.assertFalse(self.frozen(MASTER))
         self.transfer(MASTER, MASTER, 0)
         self.transferFrom(MASTER, MASTER, MASTER, 0)
         self.fake_court.confiscateBalance(owner, target)
         self.unfreezeAccount(owner, target)
-        self.burn(owner, UNIT)
+        self.diminishPool(owner, UNIT)
 
         # These calls should not work when the price is stale.
         # That they work when not stale is guaranteed by other tests, hopefully.
@@ -591,7 +698,7 @@ class TestEtherNomin(unittest.TestCase):
         self.assertGreater(get_eth_balance(owner), 7 * UNIT)
         self.assertEqual(self.nominPool(), UNIT)
         self.assertEqual(self.balanceOf(owner), UNIT)
-        self.assertReverts(self.issue, owner, UNIT, 5 * UNIT)
+        self.assertReverts(self.replenishPool, owner, UNIT, 5 * UNIT)
         self.assertReverts(self.buy, owner, UNIT, pce)
         self.assertReverts(self.sell, owner, UNIT)
 
@@ -606,10 +713,11 @@ class TestEtherNomin(unittest.TestCase):
         # Confirm that sell works regardless of staleness when in liquidation
         self.sell(owner, UNIT)
         # We can also burn under these conditions.
-        self.burn(owner, UNIT)
+        self.diminishPool(owner, UNIT)
 
         # Finally that updating the price gets us out of the stale period
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertFalse(self.priceIsStale())
         self.terminateLiquidation(owner)
 
@@ -627,8 +735,9 @@ class TestEtherNomin(unittest.TestCase):
         oracle = self.oracle()
         target = W3.eth.accounts[1]
 
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, 10 * UNIT, 20 * ETHER)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, 10 * UNIT, 20 * ETHER)
         ethercost = self.purchaseCostEther(10 * UNIT)
         self.buy(owner, 10 * UNIT, ethercost)
 
@@ -636,7 +745,7 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.balanceOf(target), 0)
 
         # Should be impossible to transfer to the nomin contract itself.
-        self.assertReverts(self.transfer, owner, self.nomin.address, UNIT)
+        self.assertReverts(self.transfer, owner, self.nomin_real.address, UNIT)
 
         self.transfer(owner, target, 5 * UNIT)
         remainder = 10 * UNIT - self.transferPlusFee(5 * UNIT)
@@ -646,7 +755,7 @@ class TestEtherNomin(unittest.TestCase):
         self.debugFreezeAccount(owner, target)
 
         self.assertReverts(self.transfer, owner, target, UNIT)
-        self.assertReverts(self.transfer, target, owner, UNIT)
+        # self.assertReverts(self.transfer, target, owner, UNIT)
 
         self.unfreezeAccount(owner, target)
 
@@ -671,8 +780,9 @@ class TestEtherNomin(unittest.TestCase):
 
         self.approve(owner, proxy, 10000 * UNIT)
 
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, 10 * UNIT, 20 * ETHER)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, 10 * UNIT, 20 * ETHER)
         ethercost = self.purchaseCostEther(10 * UNIT)
         self.buy(owner, 10 * UNIT, ethercost)
 
@@ -680,7 +790,7 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.balanceOf(target), 0)
 
         # Should be impossible to transfer to the nomin contract itself.
-        self.assertReverts(self.transferFrom, proxy, owner, self.nomin.address, UNIT)
+        self.assertReverts(self.transferFrom, proxy, owner, self.nomin_real.address, UNIT)
 
         self.transferFrom(proxy, owner, target, 5 * UNIT)
         remainder = 10 * UNIT - self.transferPlusFee(5 * UNIT)
@@ -700,79 +810,84 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.balanceOf(owner), remainder + qty)
         self.assertEqual(self.balanceOf(target), 0)
 
-    def test_issue(self):
+    def test_replenishPool(self):
         owner = self.owner()
         oracle = self.oracle()
 
         # Only the contract owner should be able to issue new nomins.
-        self.updatePrice(oracle, UNIT)
-        self.assertReverts(self.issue, W3.eth.accounts[4], UNIT, 2 * ETHER)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.assertReverts(self.replenishPool, W3.eth.accounts[4], UNIT, 2 * ETHER)
 
         self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 0)
 
         # Revert if less than 2x collateral is provided 
-        self.assertReverts(self.issue, owner, UNIT, 2 * ETHER - 1)
+        self.assertReverts(self.replenishPool, owner, UNIT, 2 * ETHER - 1)
 
         # Issue a nomin into the pool
-        self.issue(owner, UNIT, 2 * ETHER)
-        self.assertEqual(self.totalSupply(), UNIT)
+        self.replenishPool(owner, UNIT, 2 * ETHER)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), UNIT)
-        self.assertEqual(get_eth_balance(self.nomin.address), 2 * ETHER)
+        self.assertEqual(get_eth_balance(self.nomin_real.address), 2 * ETHER)
 
         # Issuing more nomins should stack with existing supply
-        self.issue(owner, UNIT, 2 * ETHER)
-        self.assertEqual(self.totalSupply(), 2 * UNIT)
+        self.replenishPool(owner, UNIT, 2 * ETHER)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 2 * UNIT)
-        self.assertEqual(get_eth_balance(self.nomin.address), 4 * ETHER)
+        self.assertEqual(get_eth_balance(self.nomin_real.address), 4 * ETHER)
 
         # Issue more into the pool for free if price goes up
-        self.updatePrice(oracle, 2 * UNIT)
+        self.updatePrice(oracle, 2 * UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertFalse(self.isLiquidating())
-        self.assertReverts(self.issue, owner, 2 * UNIT + 1, 0)
-        self.issue(owner, 2 * UNIT, 0)
-        self.assertEqual(self.totalSupply(), 4 * UNIT)
+        self.assertReverts(self.replenishPool, owner, 2 * UNIT + 1, 0)
+        self.replenishPool(owner, 2 * UNIT, 0)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 4 * UNIT)
-        self.assertEqual(get_eth_balance(self.nomin.address), 4 * ETHER)
+        self.assertEqual(get_eth_balance(self.nomin_real.address), 4 * ETHER)
 
         # provide more than 2x collateral for new issuance if price drops
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         self.assertFalse(self.isLiquidating())
-        self.assertReverts(self.issue, owner, UNIT, 2 * ETHER)
-        self.assertReverts(self.issue, owner, UNIT, 6 * ETHER - 1)
-        self.issue(owner, UNIT, 6 * ETHER)
-        self.assertEqual(self.totalSupply(), 5 * UNIT)
+        self.assertReverts(self.replenishPool, owner, UNIT, 2 * ETHER)
+        self.assertReverts(self.replenishPool, owner, UNIT, 6 * ETHER - 1)
+        self.replenishPool(owner, UNIT, 6 * ETHER)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 5 * UNIT)
-        self.assertEqual(get_eth_balance(self.nomin.address), 10 * ETHER)
+        self.assertEqual(get_eth_balance(self.nomin_real.address), 10 * ETHER)
 
-    def test_burn(self):
+    def test_diminishPool(self):
         owner = self.owner()
         oracle = self.oracle()
 
         # issue some nomins to be burned
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, 10 * UNIT, 20 * ETHER)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, 10 * UNIT, 20 * ETHER)
 
         # Only the contract owner should be able to burn nomins.
-        self.assertReverts(self.burn, W3.eth.accounts[4], UNIT)
+        self.assertReverts(self.diminishPool, W3.eth.accounts[4], UNIT)
 
         # It should not be possible to burn more nomins than are in the pool.
-        self.assertReverts(self.burn, owner, 11 * UNIT)
+        self.assertReverts(self.diminishPool, owner, 11 * UNIT)
 
         # Burn part of the pool
-        self.assertEqual(self.totalSupply(), 10 * UNIT)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 10 * UNIT)
-        self.burn(owner, UNIT)
-        self.assertEqual(self.totalSupply(), 9 * UNIT)
+        self.diminishPool(owner, UNIT)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 9 * UNIT)
 
         # Burn the remainder of the pool
-        self.burn(owner, self.nominPool())
+        self.diminishPool(owner, self.nominPool())
         self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 0)
 
     def test_buy(self):
-        self.updatePrice(self.oracle(), UNIT)
+        self.updatePrice(self.oracle(), UNIT, self.now_block_time())
+        fast_forward(2)
         buyer = W3.eth.accounts[4]
 
         # Should not be possible to buy when there's no supply
@@ -780,8 +895,8 @@ class TestEtherNomin(unittest.TestCase):
         self.assertReverts(self.buy, buyer, UNIT, cost)
 
         # issue some nomins to be burned
-        self.issue(self.owner(), 5 * UNIT, 10 * ETHER)
-        self.assertEqual(self.totalSupply(), 5 * UNIT)
+        self.replenishPool(self.owner(), 5 * UNIT, 10 * ETHER)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 5 * UNIT)
 
         # Should not be able to purchase with the wrong quantity of ether.
@@ -790,7 +905,7 @@ class TestEtherNomin(unittest.TestCase):
 
         self.assertEqual(self.balanceOf(buyer), 0)
         self.buy(buyer, UNIT, cost)
-        self.assertEqual(self.totalSupply(), 5 * UNIT)
+        self.assertEqual(self.totalSupply(), UNIT)
         self.assertEqual(self.nominPool(), 4 * UNIT)
         self.assertEqual(self.balanceOf(buyer), UNIT)
 
@@ -800,7 +915,7 @@ class TestEtherNomin(unittest.TestCase):
 
         # But it should be possible to buy exactly that quantity
         self.buy(buyer, purchaseMin, self.purchaseCostEther(purchaseMin))
-        self.assertEqual(self.totalSupply(), 5 * UNIT)
+        self.assertEqual(self.totalSupply(), UNIT + UNIT // 100)
         self.assertEqual(self.nominPool(), 4 * UNIT - (UNIT // 100))
         self.assertEqual(self.balanceOf(buyer), UNIT + UNIT // 100)
 
@@ -818,10 +933,11 @@ class TestEtherNomin(unittest.TestCase):
 
     def test_sell(self):
         # Prepare a seller who owns some nomins.
-        self.updatePrice(self.oracle(), UNIT)
+        self.updatePrice(self.oracle(), UNIT, self.now_block_time())
+        fast_forward(2)
         seller = W3.eth.accounts[4]
-        self.issue(self.owner(), 5 * UNIT, 10 * ETHER)
-        self.assertEqual(self.totalSupply(), 5 * UNIT)
+        self.replenishPool(self.owner(), 5 * UNIT, 10 * ETHER)
+        self.assertEqual(self.totalSupply(), 0)
         self.assertEqual(self.nominPool(), 5 * UNIT)
         self.assertEqual(self.balanceOf(seller), 0)
 
@@ -842,7 +958,7 @@ class TestEtherNomin(unittest.TestCase):
         # This assertAlmostEqual hack is only because ganache refuses to be sensible about gas prices.
         # The receipt refuses to include the gas price and the values appear are inconsistent anyway.
         self.assertAlmostEqual(self.saleProceedsEther(2 * UNIT) / UNIT, (get_eth_balance(seller) - pre_balance) / UNIT)
-        self.assertEqual(self.totalSupply(), 5 * UNIT)
+        self.assertEqual(self.totalSupply(), 3 * UNIT)
         self.assertEqual(self.nominPool(), 2 * UNIT)
         self.assertEqual(self.balanceOf(seller), 3 * UNIT)
 
@@ -863,38 +979,43 @@ class TestEtherNomin(unittest.TestCase):
         self.assertTrue(self.isLiquidating())
         self.assertEqual(block_time(tx_receipt.blockNumber), self.liquidationTimestamp())
         self.assertEqual(len(tx_receipt.logs), 1)
-        self.assertEqual(get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[0])['event'], "Liquidation")
+        self.assertEqual(get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[0])['event'], "LiquidationBegun")
 
         # This call should not work if liquidation has begun.
-        self.assertReverts(self.forceLiquidation, owner) 
+        self.assertReverts(self.forceLiquidation, owner)
 
     def test_autoLiquidation(self):
         owner = self.owner()
         oracle = self.oracle()
 
         # Do not liquidate if there's nothing in the pool.
-        self.updatePrice(oracle, UNIT // 10)
+        self.updatePrice(oracle, UNIT // 10, self.now_block_time())
+        fast_forward(2)
         self.assertFalse(self.isLiquidating())
 
         # Issue something so that we can liquidate.
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, UNIT, 2 * UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, UNIT, 2 * UNIT)
 
         # Ordinary price updates don't cause liquidation.
-        self.updatePrice(oracle, UNIT // 2)
+        self.updatePrice(oracle, UNIT // 2, self.now_block_time())
+        fast_forward(2)
         self.assertFalse(self.isLiquidating())
 
         # Price updates inducing sub-unity collateralisation ratios cause liquidation.
-        tx_receipt = self.updatePrice(oracle, UNIT // 2 - 1)
+        tx_receipt = self.updatePrice(oracle, UNIT // 2 - 1, self.now_block_time())
+        fast_forward(2)
         self.assertTrue(self.isLiquidating())
         self.assertEqual(len(tx_receipt.logs), 2)
         price_update_log = get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[0])
         liquidation_log = get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[1])
         self.assertEqual(price_update_log['event'], 'PriceUpdated')
-        self.assertEqual(liquidation_log['event'], 'Liquidation')
+        self.assertEqual(liquidation_log['event'], 'LiquidationBegun')
 
         # The auto liquidation check should do nothing when already under liquidation.
-        tx_receipt = self.updatePrice(oracle, UNIT // 3 - 1)
+        tx_receipt = self.updatePrice(oracle, UNIT // 3 - 1, self.now_block_time())
+        fast_forward(2)
         self.assertEqual(len(tx_receipt.logs), 1)
         price_update_log = get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[0])
         self.assertEqual(price_update_log['event'], 'PriceUpdated')
@@ -912,7 +1033,7 @@ class TestEtherNomin(unittest.TestCase):
         oneEightyDays = 180 * 24 * 60 * 60
 
         self.forceLiquidation(owner)
-        self.assertEqual(self.liquidationPeriod(), ninetyDays) # Default 90 days.
+        self.assertEqual(self.liquidationPeriod(), ninetyDays)  # Default 90 days.
         self.assertReverts(self.extendLiquidationPeriod, owner, 12309198139871)
         self.extendLiquidationPeriod(owner, 1)
         self.assertEqual(self.liquidationPeriod(), ninetyDays + 1)
@@ -940,17 +1061,21 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.liquidationTimestamp(), 2**256 - 1)
         self.assertEqual(self.liquidationPeriod(), 90 * 24 * 60 * 60)
         self.assertEqual(len(tx_receipt.logs), 1)
-        self.assertEqual(get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[0])['event'], "LiquidationTerminated")
+        self.assertEqual(get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[0])['event'],
+                         "LiquidationTerminated")
 
         # Should not be able to terminate liquidation if the supply is undercollateralised.
-        self.updatePrice(oracle, 2 * UNIT)
-        self.issue(owner, UNIT, UNIT)
-        self.updatePrice(oracle, UNIT - 1) 
-        self.assertTrue(self.isLiquidating()) # Price update triggers liquidation.
+        self.updatePrice(oracle, 2 * UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, UNIT, UNIT)
+        self.updatePrice(oracle, UNIT - 1, self.now_block_time())
+        fast_forward(2)
+        self.assertTrue(self.isLiquidating())  # Price update triggers liquidation.
         self.assertReverts(self.terminateLiquidation, owner)
 
         # But if the price recovers we should be fine to terminate.
-        self.updatePrice(oracle, UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
         self.terminateLiquidation(owner)
         self.assertFalse(self.isLiquidating())
 
@@ -964,8 +1089,9 @@ class TestEtherNomin(unittest.TestCase):
         owner = self.owner()
         oracle = self.oracle()
 
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, 2 * UNIT, 4 * UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, 2 * UNIT, 4 * UNIT)
         self.buy(owner, UNIT, self.purchaseCostEther(UNIT))
 
         self.assertFalse(self.canSelfDestruct())
@@ -974,8 +1100,9 @@ class TestEtherNomin(unittest.TestCase):
         # Not enough time elapsed.
         self.assertFalse(self.canSelfDestruct())
         fast_forward(seconds=self.liquidationPeriod() + 10)
-        self.assertTrue(self.canSelfDestruct()) 
-        self.updatePrice(oracle, UNIT)
+        self.assertTrue(self.canSelfDestruct())
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
 
         self.terminateLiquidation(owner)
         self.sell(owner, UNIT)
@@ -992,8 +1119,9 @@ class TestEtherNomin(unittest.TestCase):
         self.assertNotEqual(not_owner, owner)
 
         # Buy some nomins so that we can't short circuit self-destruction.
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, UNIT, 2 * UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, UNIT, 2 * UNIT)
         self.buy(owner, UNIT, self.purchaseCostEther(UNIT))
 
         self.assertFalse(self.isLiquidating())
@@ -1021,14 +1149,15 @@ class TestEtherNomin(unittest.TestCase):
 
         # Should not be able to self-destruct if the period was terminated.
         # Refresh the price so we can terminate liquidation.
-        self.updatePrice(self.oracle(), self.etherPrice())
+        self.updatePrice(self.oracle(), self.etherPrice(), self.now_block_time())
+        fast_forward(2)
         self.terminateLiquidation(owner)
         self.assertReverts(self.selfDestruct, owner)
 
         # Check that the beneficiary receives the entire balance of the smart contract.
         self.forceLiquidation(owner)
         fast_forward(seconds=self.liquidationPeriod() + 1)
-        value = get_eth_balance(self.nomin.address)
+        value = get_eth_balance(self.nomin_real.address)
         beneficiary = self.beneficiary()
         pre_balance = get_eth_balance(beneficiary)
         self.selfDestruct(owner)
@@ -1041,15 +1170,16 @@ class TestEtherNomin(unittest.TestCase):
         self.assertNotEqual(not_owner, owner)
 
         # Buy some nomins so that we can't immediately short circuit self-destruction.
-        self.updatePrice(oracle, UNIT)
-        self.issue(owner, UNIT, 2 * UNIT)
+        self.updatePrice(oracle, UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, UNIT, 2 * UNIT)
         self.buy(owner, UNIT // 2, self.purchaseCostEther(UNIT // 2))
 
         self.forceLiquidation(owner)
 
         # Should not be able to self-destruct, as one week has not yet elapsed.
         self.assertReverts(self.selfDestruct, owner)
-        
+
         fast_forward(weeks=2)
 
         # Should not be able to self-destruct as there are still some nomins in circulation.
@@ -1069,29 +1199,33 @@ class TestEtherNomin(unittest.TestCase):
         self.assertEqual(self.court(), self.fake_court.address)
 
         # The target must have some nomins. We will issue 10 for him to buy
-        self.updatePrice(self.oracle(), UNIT)
-        self.issue(owner, 10 * UNIT, 20 * ETHER)
+        self.updatePrice(self.oracle(), UNIT, self.now_block_time())
+        fast_forward(2)
+        self.replenishPool(owner, 10 * UNIT, 20 * ETHER)
         ethercost = self.purchaseCostEther(10 * UNIT)
         send_value(owner, target, ethercost)
         self.buy(target, 10 * UNIT, ethercost)
         self.assertEqual(self.balanceOf(target), 10 * UNIT)
 
+        motion_id = 1
+        self.fake_court.setTargetMotionID(owner, target, motion_id)
+
         # Attempt to confiscate even though the conditions are not met.
-        self.fake_court.setConfirming(owner, target, False)
-        self.fake_court.setVotePasses(owner, target, False)
+        self.fake_court.setConfirming(owner, motion_id, False)
+        self.fake_court.setVotePasses(owner, motion_id, False)
         self.assertReverts(self.fake_court.confiscateBalance, owner, target)
 
-        self.fake_court.setConfirming(owner, target, True)
-        self.fake_court.setVotePasses(owner, target, False)
+        self.fake_court.setConfirming(owner, motion_id, True)
+        self.fake_court.setVotePasses(owner, motion_id, False)
         self.assertReverts(self.fake_court.confiscateBalance, owner, target)
 
-        self.fake_court.setConfirming(owner, target, False)
-        self.fake_court.setVotePasses(owner, target, True)
+        self.fake_court.setConfirming(owner, motion_id, False)
+        self.fake_court.setVotePasses(owner, motion_id, True)
         self.assertReverts(self.fake_court.confiscateBalance, owner, target)
 
         # Set up the target balance to be confiscatable.
-        self.fake_court.setConfirming(owner, target, True)
-        self.fake_court.setVotePasses(owner, target, True)
+        self.fake_court.setConfirming(owner, motion_id, True)
+        self.fake_court.setVotePasses(owner, motion_id, True)
 
         # Only the court should be able to confiscate balances.
         self.assertReverts(self.confiscateBalance, owner, target)
@@ -1102,31 +1236,31 @@ class TestEtherNomin(unittest.TestCase):
         self.fake_court.confiscateBalance(owner, target)
         self.assertEqual(self.balanceOf(target), 0)
         self.assertEqual(self.feePool(), pre_feePool + pre_balance)
-        self.assertTrue(self.isFrozen(target))
+        self.assertTrue(self.frozen(target))
 
     def test_unfreezeAccount(self):
         owner = self.owner()
         target = W3.eth.accounts[1]
 
         # The nomin contract itself should not be unfreezable.
-        tx_receipt = self.unfreezeAccount(owner, self.nomin.address)
-        self.assertTrue(self.isFrozen(self.nomin.address))
+        tx_receipt = self.unfreezeAccount(owner, self.nomin_real.address)
+        self.assertTrue(self.frozen(self.nomin_real.address))
         self.assertEqual(len(tx_receipt.logs), 0)
 
         # Unfreezing non-frozen accounts should not do anything.
-        self.assertFalse(self.isFrozen(target))
+        self.assertFalse(self.frozen(target))
         tx_receipt = self.unfreezeAccount(owner, target)
-        self.assertFalse(self.isFrozen(target))
+        self.assertFalse(self.frozen(target))
         self.assertEqual(len(tx_receipt.logs), 0)
 
         self.debugFreezeAccount(owner, target)
-        self.assertTrue(self.isFrozen(target))
+        self.assertTrue(self.frozen(target))
 
         # Only the owner should be able to unfreeze an account.
         self.assertReverts(self.unfreezeAccount, target, target)
 
         tx_receipt = self.unfreezeAccount(owner, target)
-        self.assertFalse(self.isFrozen(target))
+        self.assertFalse(self.frozen(target))
 
         # Unfreezing should emit the appropriate log.
         log = get_event_data_from_log(self.nomin_event_dict, tx_receipt.logs[0])
@@ -1137,6 +1271,7 @@ class TestEtherNomin(unittest.TestCase):
         owner = self.owner()
         self.debugWithdrawAllEther(owner, owner)
         self.debugEmptyFeePool(owner)
-        self.assertEqual(get_eth_balance(self.nomin.address), 0)
-        send_value(owner, self.nomin.address, ETHER)
-        self.assertEqual(get_eth_balance(self.nomin.address), ETHER)
+        self.assertEqual(get_eth_balance(self.nomin_real.address), 0)
+        send_value(owner, self.nomin.address, ETHER // 2)
+        send_value(owner, self.nomin_real.address, ETHER // 2)
+        self.assertEqual(get_eth_balance(self.nomin_real.address), ETHER)
